@@ -14,7 +14,7 @@ function page(mode='panel'){
   class Image{constructor(){counts.images++;this.naturalWidth=this.width=3840;this.naturalHeight=this.height=2160;}set src(v){queueMicrotask(()=>this.onload?.());}decode(){return Promise.resolve();}}
   class Audio{constructor(){this.active=false;}configure(){}async setActive(v){counts.audio++;this.active=v;return v;}tap(){}}
   const window={chrome:{webview:{postMessage(){}}},dispatchEvent(){},PondCore:core};
-  const global={window,document,console:{warn(){},info(){}},Event:class{},Image,URLSearchParams,innerWidth:1280,innerHeight:720,devicePixelRatio:2,location:{search:`?mode=${mode}`,protocol:'https:'},localStorage:{getItem(){return null;},setItem(){}},matchMedia(){return{matches:false};},setTimeout(){return ++id;},clearTimeout(){},setInterval(){return ++id;},clearInterval(){},requestAnimationFrame(fn){raf.set(++id,fn);return id;},cancelAnimationFrame(n){raf.delete(n);},addEventListener(type,fn){events.set(type,fn);},performance:{now(){return 100;}},PondCore:core,PondAudio:{PondAudio:Audio,NATURE_DEFAULTS:{},MUSIC:[],WATERS:[],applyNaturePreset(){}},PondArt:{miscSprites(preview){counts[preview?'previewSprites':'fullSprites']++;return{};},fishSprite(){return{};}},PondGL:{FISH_PPU:3.5,createRenderer(canvas){counts.renderers++;return {canvas,kind:'webgl2',resize(){},imageToScreen(x,y){return[x/2,y/2];},setFish(){},prepareBackground(){},setBackground(){},render(){counts.frames++;return true;},dispose(){}};}},PondScene:{floatMask(){return{width:1920,height:1080};},moonPhase(){return{name:'新月'};},drawKoi2D(){},PondScene:class{constructor(R){this.R=R;this.chats=[];this.events=[];}setSeason(){}layout(){counts.layouts++;}update(){}setLook(){}draw(){}shelterPoints(){return[];}}}};
+  const global={window,document,console:{warn(){},info(){}},Event:class{},Image,URLSearchParams,innerWidth:1280,innerHeight:720,devicePixelRatio:2,location:{search:`?mode=${mode}`,protocol:'https:'},localStorage:{getItem(){return null;},setItem(){}},matchMedia(){return{matches:false};},setTimeout(){return ++id;},clearTimeout(){},setInterval(){return ++id;},clearInterval(){},requestAnimationFrame(fn){raf.set(++id,fn);return id;},cancelAnimationFrame(n){raf.delete(n);},addEventListener(type,fn){events.set(type,fn);},performance:{now(){return 100;}},PondCore:core,PondAudio:{PondAudio:Audio,NATURE_DEFAULTS:{},MUSIC:[],WATERS:[],applyNaturePreset(){}},PondArt:{miscSprites(preview){counts[preview?'previewSprites':'fullSprites']++;return{};},fishSprite(){return{};}},PondGL:{FISH_PPU:3.5,createRenderer(canvas){counts.renderers++;return {canvas,kind:'webgl2',resize(){},imageToScreen(x,y){return[x/2,y/2];},setFish(){},prepareBackground(){},setBackground(){},render(){counts.frames++;return true;},dispose(){}};}},PondScene:{floatMask(){return{width:1920,height:1080};},moonPhase(){return{name:'新月'};},drawKoi2D(){},PondScene:class{constructor(R){this.R=R;this.chats=[];this.events=[];this.wakes=new Set();}setSeason(){}layout(){counts.layouts++;}update(){}setLook(){}draw(){}drop(){}highlight(){}shelterPoints(){return[];}}}};
   const context=vm.createContext(global);vm.runInContext(app,context);
   return{context,counts,raf,events,nodes,run(code){return vm.runInContext(code,context);}};
 }
@@ -26,6 +26,36 @@ test('面板启动不解码底图、不创建渲染器或完整精灵，设置�
   const save={rev:Date.now()+100,fish:[{...core.createFish(0),name:'同步鱼',eaten:7}],settings:{season:'summer'},daily:{date:p.run('dayKey()'),count:3}};
   p.context.raw=JSON.stringify(save);p.run('window.__pondSync(raw)');assert.equal(p.run('simulation.fish[0].name'),'同步鱼');assert.equal(p.run('settings.season'),'summer');assert.equal(p.counts.renderers,0);
   assert.deepEqual([p.nodes.get('#labels').width,p.nodes.get('#labels').height],[1,1]);
+});
+test('跨窗口同步新鱼必须补齐运行态坐标，不能把没有 x/y 的存档对象放进池塘',async()=>{
+  const p=page('corner');await new Promise(resolve=>setImmediate(resolve));
+  const src=core.createFish(0);delete src.x;delete src.y;delete src.angle;delete src.phase;delete src.v;
+  const save={rev:Date.now()+100,fish:[src],settings:{},daily:{date:p.run('dayKey()'),count:0}};
+  p.context.raw=JSON.stringify(save);p.run('window.__pondSync(raw)');
+  const f=p.run('simulation.fish[0]');
+  assert.ok(Number.isFinite(f.x)&&Number.isFinite(f.y),'新鱼必须有有效的初始位置');
+  assert.equal(f.id,src.id);assert.equal(f.name,src.name);
+});
+test('锦鲤列表卡片可视化当前体型与相对来时的成长',()=>{
+  assert.match(app,/const base=f\.baseSize\|\|f\.size,maxSize=Math\.min\(KOI_SIZE\.max,base\*1\.42\)/,'须按来时体型与实际可达上限计算成长');
+  assert.match(app,/sizeNote\.textContent=`体型 \$\{f\.size\.toFixed\(2\)\} · \$\{progress>=\.999\?'已到上限':`上限 \$\{maxSize\.toFixed\(2\)\}`\}`/,'卡片须显示当前体型与该鱼自身的上限');
+  assert.match(app,/tile\.append\(thumb,grow,sizeNote,foot\)/,'体型标签须进入列表卡片');
+  const css=fs.readFileSync(require.resolve('../style.css'),'utf8');
+  assert.match(css,/\.size-note\{[^}]*text-overflow:ellipsis/,'体型标签须有紧凑样式');
+  assert.match(app,/const progress=maxSize>base\+\.001\?clamp\(\(f\.size-base\)\/\(maxSize-base\),0,1\):1/,'进度条须表示已用掉的成长空间，满体型时为满格');
+});
+test('成长数据校正：新鱼记录选中的体型为来时体型，旧存档虚假成长在载入时归零',()=>{
+  assert.match(app,/size,baseSize:size,growthBase:0,eaten:0,seed:previewFish\.seed/,'加鱼时须把滑块选中的体型记为 baseSize');
+  assert.match(app,/function normalizeGrowth\(f\)\{[\s\S]{0,300}if\(f\.size>base\*\(1\+gain\)\+\.01\)f\.baseSize=Math\.min\(f\.size,f\.size\/\(1\+gain\)\);/,'旧存档中吃食无法解释的成长须归正');
+  assert.match(app,/fish\.forEach\(normalizeGrowth\)/,'启动载入时须校正存档');
+  assert.match(app,/normalizeGrowth\(fresh\);simulation\.confineFish\(fresh\)/,'跨窗口同步的新鱼也须校正');
+});
+test('单鱼详情页支持修改体型，修改后作为新的成长起点',()=>{
+  assert.match(app,/id="profile-size" type="range" min="\$\{KOI_SIZE\.min\}" max="\$\{KOI_SIZE\.max\}" step="0\.01"/,'详情页须有体型滑块');
+  assert.match(app,/f\.size=next;f\.baseSize=next;f\.growthBase=f\.eaten;f\.spine=null/,'调整后须以新体型为起点并重建鱼身');
+  assert.match(app,/persist\(\);renderFishDetail\(f\);toast\(`「\$\{f\.name\}」的体型已调整为/,'修改后须保存并刷新页面');
+  assert.match(app,/id="profile-top-back">← 返回小伙伴/,'编辑页顶部须有返回按钮');
+  assert.match(app,/\$\('#profile-top-back'\)\?\.addEventListener\('click',backToCollection\)/,'返回按钮须能回到小伙伴列表');
 });
 test('原生帧探针与窗口动画原生重绘可读动画时钟并强制唤醒停滞帧',async()=>{
   const p=page('corner');await new Promise(resolve=>setImmediate(resolve));
@@ -108,4 +138,89 @@ test('resize事件合并到一帧，相同布局不重复重置场景，销毁�
   assert.equal(p.counts.renderers,1);const layouts=p.counts.layouts;p.run('resize();resize()');assert.equal(p.counts.layouts,layouts);
   const before=p.raf.size;p.run('requestResize();requestResize();requestResize()');assert.equal(p.raf.size,before+1);
   p.run('disposePage();disposePage()');assert.equal(p.raf.size,0);assert.equal(p.run('appDisposed'),true);
+});
+
+// 画质自适应：调度空洞（切 App、窗口动画）不能触发降级，真正持续慢才降，恢复要连续流畅且带滞回。
+test('画质自适应按帧间隔中位数判定：秒级空洞不降级，持续慢才降级，恢复有滞回',()=>{
+  const src=section('const perf={t:0,level:0','function syncBackdrop(');
+  const c={window:{}};vm.runInNewContext(src,c);
+  const target=60,dpr=2,W=5;
+  const fresh=()=>({t:0,level:0,scales:[1,.72,.5],gaps:[],good:0,log:0});
+  // 喂 n 个完整判定窗口（窗口累计真实帧间隔到 5s，多一帧触发判定）。
+  const feedWindows=(p,elapsed,n)=>{let change=false;const N=Math.ceil(W/elapsed)+1;for(let k=0;k<n;k++)for(let i=0;i<N;i++){const r=c.perfTick(p,elapsed,target,dpr);if(r)change=r;}return change;};
+  // 全速帧 + 夹一个 3 秒切 App 空洞：空洞被丢弃，中位数仍是 16ms，不降级。
+  let p=fresh();
+  feedWindows(p,1/60,1);
+  for(let i=0;i<3;i++)c.perfTick(p,3,target,dpr);
+  assert.equal(feedWindows(p,1/60,1),false,'切 App 空洞不能触发降级');
+  assert.equal(p.level,0,'仍是满速帧，不该降级');
+  assert.ok(p.log>55,'中位数应反映真实满速帧，实际 '+p.log);
+  // 持续慢：每帧 50ms → 20fps，远低于 45fps 阈值，降级。
+  p=fresh();
+  assert.equal(feedWindows(p,.05,1),'down','持续慢应降级');
+  assert.equal(p.level,1);
+  // 恢复要连续四个窗口且 fps>58.8；50fps 不足恢复线，level 不动且连续计数清零。
+  feedWindows(p,1/50,2);assert.equal(p.level,1,'50fps 不足以恢复');assert.equal(p.good,0,'低于恢复线时连续计数清零');
+  feedWindows(p,1/60,3);assert.equal(p.level,1,'不足四个窗口不能恢复');
+  assert.equal(feedWindows(p,1/60,1),'up','连续四个满速窗口后恢复');
+  assert.equal(p.level,0);
+  // 1× 屏（baseDpr=1）从不降级；降级最多两级。
+  p=fresh();
+  assert.equal(c.perfTick(p,.05,target,1),false,'1× 屏不该降级');
+  feedWindows(p,.05,1);assert.equal(p.level,1);
+  feedWindows(p,.05,1);assert.equal(p.level,2,'最多降两级');
+  feedWindows(p,.05,1);assert.equal(p.level,2,'到顶后不再降');
+});
+test('画质自适应统计用真实帧间隔，暂停期不把墙钟空洞累加进窗口',()=>{
+  const src=section('const perf={t:0,level:0','function syncBackdrop(');
+  const c={window:{}};vm.runInNewContext(src,c);
+  const p={t:0,level:0,scales:[1,.72,.5],gaps:[],good:0,log:0};
+  // 大量空洞本身不构成一个窗口：窗口只累计有效帧间隔，空洞不推进判定。
+  for(let i=0;i<50;i++)c.perfTick(p,5,60,2);
+  assert.equal(p.t,0);assert.equal(p.gaps.length,0);
+  assert.equal(p.log,0,'只有空洞时不应产生 fps 读数');
+});
+
+// 遮挡降帧：轮询要够快、窗口动画结束要立即补测、解除遮挡时必须把上限交还给页面设置。
+test('macOS 宿主遮挡降帧：快速轮询、动画结束补测、解除时交还帧率设置',()=>{
+  const mac=fs.readFileSync(require.resolve('../native/macos/main.swift'),'utf8');
+  assert.match(mac,/commonTimer\(1\.2\)/,'轮询间隔须短于 2 秒，避免最小化后恢复迟缓');
+  assert.match(mac,/private func pollCoverage\(\)/,'检测逻辑须可复用，供定时器与补测共同调用');
+  assert.match(mac,/repaintPulse = nil[\s\S]{0,200}self\.pollCoverage\(\)/,'窗口动画结束须立即补测一次');
+  assert.match(mac,/let cap = pondCovered \? 12 : 0/,'解除遮挡须传 0 把帧率交还页面');
+  assert.match(mac,/window\.__pondHostFpsCap && window\.__pondHostFpsCap\(n\)/,'宿主须通过页面接口下发上限');
+  const appSrc=fs.readFileSync(require.resolve('../app.js'),'utf8');
+  assert.match(appSrc,/window\.__pondHostFpsCap=\(n\)=>\{hostFpsCap=clamp\(Number\(n\)\|\|0,0,144\);nextFrameAt=0;\}/,'0 表示解除限制并立即重排帧');
+  assert.match(appSrc,/const targetFps=\(\)=>Math\.min\(hostFps,settings\.quality==='eco'\?30:60,hostFpsCap\|\|144\)/,'上限须与画面品质设置取较小值，不覆盖用户选择');
+});
+
+// 锁屏/休眠必须真正冻结：页面暂停之外，宿主的三个重绘/探测定时器也要停，并补上锁屏通知。
+test('macOS 宿主锁屏休眠冻结渲染：停掉宿主定时器并监听分布式锁屏通知',()=>{
+  const mac=fs.readFileSync(require.resolve('../native/macos/main.swift'),'utf8');
+  assert.match(mac,/private var screenLocked = false/,'需要独立的锁屏状态');
+  assert.match(mac,/private var frozen: Bool \{ screensAsleep \|\| screenLocked \}/,'锁屏与休眠统一为冻结条件');
+  assert.match(mac,/NSNotification\.Name\("com\.apple\.screenIsLocked"\)/,'须监听分布式锁屏通知：sessionDidResignActive 不覆盖锁屏');
+  assert.match(mac,/NSNotification\.Name\("com\.apple\.screenIsUnlocked"\)/,'解锁要恢复');
+  assert.match(mac,/private func applyFrozen\(\)/,'冻结入口须统一处理');
+  assert.match(mac,/if frozen \{[\s\S]{0,400}coverageTimer\?\.invalidate\(\)[\s\S]{0,400}frameWatch\?\.invalidate\(\)[\s\S]{0,400}repaintHeartbeat\?\.invalidate\(\)/,'冻结须停掉全部宿主定时器');
+  assert.match(mac,/startCoveragePolling\(\)[\s\S]{0,100}startFrameWatch\(\)[\s\S]{0,100}startRepaintHeartbeat\(\)/,'解冻须恢复定时器');
+  assert.match(mac,/let paused = userPaused \|\| frozen/,'页面暂停条件须包含冻结');
+  assert.match(mac,/private var lockPollTimer: Timer\?/,'须有独立的锁屏轮询定时器');
+  assert.match(mac,/startLockPolling\(\)/,'启动时须开启锁屏轮询');
+  assert.match(mac,/CGSessionCopyCurrentDictionary\(\)[\s\S]{0,120}CGSSessionScreenIsLocked/,'须轮询系统会话的权威锁屏状态');
+  assert.match(mac,/guard locked != screenLocked else \{ return \}/,'锁屏状态变化时才切换冻结，避免反复重启定时器');
+  assert.match(mac,/pane\.rects\.contains \{ \$0\.insetBy\(dx: -24, dy: -24\)\.contains\(mouse\) \}/,'指针靠近卡片时须恢复热区刷新，避免首次点击落空');
+  assert.match(mac,/pane\.rects\.contains \{ \$0\.insetBy\(dx: -6, dy: -6\)\.contains\(mouse\) \}/,'热区须有容差，卡片边缘也能点到');
+});
+
+// 自动降级开关：关闭后必须立即回到满精度，并且不再启动自适应判定。
+test('自动降级开关：默认开启，关闭后强制不降级且立刻恢复清晰度',()=>{
+  const appSrc=fs.readFileSync(require.resolve('../app.js'),'utf8');
+  assert.match(appSrc,/quality:'high',autoDowngrade:true/,'默认开启自动降级');
+  assert.match(appSrc,/'chat','autoDowngrade','autoWeather'/,'存档须读写开关状态');
+  assert.match(appSrc,/if\(time>4&&settings\.autoDowngrade\)/,'关闭后不再判定帧率');
+  assert.match(appSrc,/function forceNoDowngrade\(\)\{\s*perf\.level=0;perf\.t=0;perf\.gaps\.length=0;perf\.good=0;perf\.log=0;\s*if\(renderer\)resize\(\);\s*\}/,'关闭时须清空判定历史并立即重建画布');
+  assert.match(appSrc,/if\(!settings\.autoDowngrade\)forceNoDowngrade\(\)/,'外部保存关闭开关时也要恢复清晰度');
+  assert.match(appSrc,/\['autoDowngrade','自动降低画质','帧率不足时自动降低画面精度；关闭后始终保持清晰'\]/,'设置面板须提供开关');
+  assert.match(appSrc,/input\.dataset\.setting==='autoDowngrade'&&!input\.checked\)forceNoDowngrade\(\)/,'界面关闭开关时立即恢复清晰度');
 });

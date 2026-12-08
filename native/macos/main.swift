@@ -108,6 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var statusItem: NSStatusItem?
   private var refresh: Timer?
   private var frameWatch: Timer?
+  private var coverageTimer: Timer?
+  private var lastFpsCap = -1
+  private var pondCovered = false
   private var repaintHeartbeat: Timer?
   private var lastHeartbeatAt: TimeInterval = 0
   private var repaintPulse: Timer?
@@ -125,6 +128,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var rebuildWork: DispatchWorkItem?
   private var userPaused = false
   private var screensAsleep = false
+  private var screenLocked = false
+  private var lockPollTimer: Timer?
+  private var frozen: Bool { screensAsleep || screenLocked }
   // Latest season, weather, night and card state the pond reported, for the menu's check marks.
   private var season = "spring"
   private var weather = "sunny"
@@ -151,6 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     rebuildWallpaper()
     startFrameWatch()
     startRepaintHeartbeat()
+    startCoveragePolling()
     frameLog("startup")
     // Follow the cursor as it moves, so a control takes a click the moment the pointer reaches it.
     // (Watching mouse movement needs no special permission, unlike watching keys.)
@@ -207,7 +214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.beginFrontAppTransition()
       }
     }
-    // Nobody sees the pond while the displays sleep or another user is logged in: stop drawing it.
+    // Nobody sees the pond while the displays sleep, the screen is locked, or another user is
+    // logged in. Stop drawing it — and stop the host's own repaint/probe timers too.
     let ws = NSWorkspace.shared.notificationCenter
     for (name, asleep) in [
       (NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false),
@@ -215,9 +223,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     ] {
       ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
         self?.screensAsleep = asleep
-        self?.applyPause()
+        self?.applyFrozen()
       }
     }
+    // Locking the screen does not resign the session and does not always sleep the display, so the
+    // workspace notifications above miss it. The lock state is posted on the distributed center.
+    let dc = DistributedNotificationCenter.default()
+    dc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+      self?.screenLocked = true
+      self?.applyFrozen()
+    }
+    dc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+      self?.screenLocked = false
+      self?.applyFrozen()
+    }
+    // A remote/loginwindow session does not always post those distributed notifications. Poll the
+    // authoritative session state instead, so a locked Mac stops rendering even when the event is lost.
+    startLockPolling()
     NSLog("MoYu wallpaper ready on %d screen(s)", NSScreen.screens.count)
     if let folder = ProcessInfo.processInfo.environment["BICHI_SELFTEST"] { runSelfTest(folder: folder) }
   }
@@ -243,14 +265,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Finder usually becomes frontmost while another app minimizes. Don't make a WebKit call in
     // that window: it waits on the same compositor that is busy with the window animation.
     if ProcessInfo.processInfo.systemUptime - frontChangeAt < 1.6 { return false }
+    // Another app can stay frontmost while the pointer moves onto the desktop card. Resume rect
+    // polling around the last known controls, or the click catcher still uses stale hot spots and
+    // swallows the first tap on a button.
+    let mouse = NSEvent.mouseLocation
+    if wallpaper.contains(where: { pane in pane.rects.contains { $0.insetBy(dx: -24, dy: -24).contains(mouse) } }) { return true }
     guard let front = NSWorkspace.shared.frontmostApplication else { return true }
     return front.bundleIdentifier == "com.apple.finder"
+  }
+
+  // scheduledTimer installs the timer in the current run loop's .default mode only. Stage Manager
+  // drives its app-switch animation from another mode, so every native repaint/probe/rect timer we
+  // used to keep the pond alive was suspended exactly while the animation ran, then fired late.
+  // Register on .commonModes instead: the callbacks keep running through the animation and the
+  // invalidate() semantics at each call site stay the same.
+  private func commonTimer(_ interval: TimeInterval, _ body: @escaping (Timer) -> Void) -> Timer {
+    let timer = Timer(timeInterval: interval, repeats: true, block: body)
+    RunLoop.main.add(timer, forMode: .common)
+    return timer
   }
 
   // Keep the rect polling in one place so a space switch can stop and restart it cleanly.
   private func startRectPolling() {
     refresh?.invalidate()
-    refresh = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+    refresh = commonTimer(0.25) { [weak self] _ in
       guard let self, self.needsRectPolling else { return }
       self.refreshRects()
     }
@@ -275,7 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   // heartbeat whenever another app is frontmost, and raise it during an animation below.
   private func startRepaintHeartbeat() {
     repaintHeartbeat?.invalidate()
-    repaintHeartbeat = Timer.scheduledTimer(withTimeInterval: 1.0 / 10, repeats: true) { [weak self] _ in
+    repaintHeartbeat = commonTimer(1.0 / 10) { [weak self] _ in
       guard let self else { return }
       let now = ProcessInfo.processInfo.systemUptime
       if self.lastHeartbeatAt > 0, now - self.lastHeartbeatAt > 0.35 {
@@ -298,11 +336,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     frontChangeAt = ProcessInfo.processInfo.systemUptime
     frameLog("front-change pulse=on")
     repaintPulse?.invalidate()
-    repaintPulse = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+    repaintPulse = commonTimer(1.0 / 30) { [weak self] _ in
       guard let self else { return }
       guard ProcessInfo.processInfo.systemUptime - self.frontChangeAt < 2.0 else {
         self.repaintPulse?.invalidate()
         self.repaintPulse = nil
+        // The window list is settled now: re-read coverage at once instead of waiting for the
+        // next poll, so a just-minimized app restores the pond's frame rate immediately.
+        self.pollCoverage()
         return
       }
       for pane in self.wallpaper {
@@ -319,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   // render one frame directly. The probe is asynchronous, so it never blocks the window animation.
   private func startFrameWatch() {
     frameWatch?.invalidate()
-    frameWatch = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+    frameWatch = commonTimer(0.5) { [weak self] _ in
       self?.probeFrameWatch()
     }
   }
@@ -398,7 +439,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     for pane in wallpaper where !pane.modal {
       // A drag can carry the pointer off the card's reported rect; keep the catcher receiving the
       // mouse until the page says the drag ended, or the card would stop following the pointer.
-      let hot = pane.dragging || pane.rects.contains { $0.contains(mouse) }
+      let hot = pane.dragging || pane.rects.contains { $0.insetBy(dx: -6, dy: -6).contains(mouse) }
       guard hot != pane.hot else { continue }
       pane.hot = hot
       pane.overlay.ignoresMouseEvents = !hot
@@ -495,6 +536,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       if rect.contains(p) { return true }
     }
     return false
+  }
+
+  // How much of a pane is hidden behind real app windows. Sample a small grid and reuse the same
+  // window list for every point so one poll costs a single CGWindowListCopyWindowInfo call.
+  private static func coveredFraction(_ frame: CGRect, top: CGFloat, ours: Set<Int>, ourPID: Int32,
+                                      windows: [[String: Any]]) -> Double {
+    let systemOwners: Set<String> = ["WindowServer", "Dock", "ControlCenter", "NotificationCenter", "SystemUIServer"]
+    var blockers: [CGRect] = []
+    for info in windows {
+      if ours.contains((info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? -1) { continue }
+      guard ((info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1) >= 0 else { continue }
+      let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0
+      guard pid > 0, pid != ourPID else { continue }
+      let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+      guard !systemOwners.contains(owner) else { continue }
+      guard let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+        let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+        rect.width > 40, rect.height > 40 else { continue }
+      blockers.append(rect)
+    }
+    guard !blockers.isEmpty else { return 0 }
+    var hidden = 0, total = 0
+    for i in 1...4 { for j in 1...3 {
+      // AppKit points are bottom-up; CGWindow bounds are top-left based.
+      let p = CGPoint(x: frame.minX + frame.width * CGFloat(i) / 5,
+                      y: top - (frame.minY + frame.height * CGFloat(j) / 4))
+      total += 1
+      if blockers.contains(where: { $0.contains(p) }) { hidden += 1 }
+    } }
+    return total > 0 ? Double(hidden) / Double(total) : 0
+  }
+
+  // A pond nobody can see does not need to render at full speed. Poll at a low rate off the main
+  // thread; WebKit calls and CGWindowListCopyWindowInfo both wait on the compositor. Only push a
+  // new cap when the reading actually changes so a covered desktop stays quiet.
+  private func startCoveragePolling() {
+    coverageTimer?.invalidate()
+    coverageTimer = commonTimer(1.2) { [weak self] _ in self?.pollCoverage() }
+  }
+
+  // One reading. Runs off the main thread so CGWindowList never waits on the compositor; only
+  // the (rare) state flip comes back to the main thread. During a window animation the window
+  // list is mid-transition, so skip those readings and let the pulse-end hook poll again.
+  private func pollCoverage() {
+    guard !NSApp.isActive else { return }
+    guard ProcessInfo.processInfo.systemUptime - frontChangeAt >= 1.6 else { return }
+    windowQueryQueue.async { [weak self] in
+      guard let self else { return }
+      let covered: Bool
+      if let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        var ours = Set(self.wallpaper.flatMap { [$0.window.windowNumber, $0.overlay.windowNumber] })
+        if let interactive = self.settingsWindow { ours.insert(interactive.windowNumber) }
+        let ourPID = ProcessInfo.processInfo.processIdentifier
+        let visible = self.wallpaper.filter { !$0.modal }
+        let worst = visible.map { Self.coveredFraction($0.frame, top: top, ours: ours, ourPID: ourPID, windows: windows) }.max() ?? 0
+        covered = visible.isEmpty ? false : worst >= 0.75
+      } else { covered = false }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.pondCovered != covered else { return }
+        self.pondCovered = covered
+        self.applyFpsCap()
+        self.frameLog("coverage \(covered ? "on" : "off")")
+      }
+    }
+  }
+
+  // 12 fps while covered keeps the pond alive the instant the desktop shows again, without paying
+  // for full-rate rendering behind a full-screen app. Uncovered, lift the cap (0) and let the page's
+  // own "画面品质" setting decide 30 or 60 — the host must not override that choice.
+  private func applyFpsCap() {
+    let cap = pondCovered ? 12 : 0
+    guard cap != lastFpsCap else { return }
+    lastFpsCap = cap
+    for pane in wallpaper {
+      pane.webView.callAsyncJavaScript(
+        "window.__pondHostFpsCap && window.__pondHostFpsCap(n)", arguments: ["n": cap], in: nil, in: .page,
+        completionHandler: nil)
+    }
+    frameLog("fps cap \(cap)")
   }
 
   // While a panel is open the wallpaper is lifted above the desktop icons and made key, so every field,
@@ -673,11 +794,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   // The wallpaper rests while paused from the menu or while nobody can see it; the interactive window never does.
   private func applyPause() {
-    let paused = userPaused || screensAsleep
+    let paused = userPaused || frozen
     for entry in wallpaper {
       entry.webView.callAsyncJavaScript(
         "window.pondControl && pondControl.pause(paused)", arguments: ["paused": paused], in: nil, in: .page,
         completionHandler: nil)
+    }
+  }
+
+  // A locked or sleeping Mac must not keep a full desktop renderer alive. Pausing the page alone is
+  // not enough: the host's own heartbeat repaints the WebView layer ten times a second, the frame
+  // watch evaluates JS twice a second, and the coverage poll queries the window list. Stop all of
+  // them while frozen, and restart on wake so the freeze detection still works afterwards.
+  // Keep this timer alive while frozen: it is the only thing that can notice an unlock when the
+  // distributed notification never arrives (remote sessions and fast user switching).
+  private func startLockPolling() {
+    lockPollTimer?.invalidate()
+    lockPollTimer = commonTimer(2.0) { [weak self] _ in self?.pollLockState() }
+    pollLockState()
+  }
+
+  private func pollLockState() {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    let locked = (session?["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    guard locked != screenLocked else { return }
+    screenLocked = locked
+    applyFrozen()
+  }
+
+  private func applyFrozen() {
+    applyPause()
+    if frozen {
+      coverageTimer?.invalidate(); coverageTimer = nil
+      frameWatch?.invalidate(); frameWatch = nil
+      repaintHeartbeat?.invalidate(); repaintHeartbeat = nil
+      repaintPulse?.invalidate(); repaintPulse = nil
+      frameLog("frozen asleep=\(screensAsleep) locked=\(screenLocked)")
+    } else {
+      frameLog("thaw")
+      startCoveragePolling()
+      startFrameWatch()
+      startRepaintHeartbeat()
     }
   }
 
@@ -910,7 +1067,14 @@ extension AppDelegate: WKScriptMessageHandler {
 extension AppDelegate: WKNavigationDelegate {
   // A wallpaper page that (re)loads while the pond is paused starts out paused too.
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    if (userPaused || screensAsleep) && wallpaper.contains(where: { $0.webView === webView }) { applyPause() }
+    if wallpaper.contains(where: { $0.webView === webView }) {
+      if userPaused || frozen { applyPause() }
+      // A freshly loaded page starts at the host's default; hand it the current cap right away.
+      let cap = pondCovered ? 12 : 0
+      webView.callAsyncJavaScript(
+        "window.__pondHostFpsCap && window.__pondHostFpsCap(n)", arguments: ["n": cap], in: nil, in: .page,
+        completionHandler: nil)
+    }
     webView.evaluateJavaScript("window.pondControl && pondControl.state()") { [weak self] result, _ in
       guard let state = result as? [String: Any] else { return }
       if let s = state["season"] as? String { self?.season = s }
