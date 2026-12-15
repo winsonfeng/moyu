@@ -807,6 +807,12 @@ void main(){
     // the closing moments dissolve into the twin's opening ones. On file:// the embedded clip is a
     // several-MB data URL and a cloned twin may never decode, so that path keeps one video and hides
     // the seam with a snapshot of the last frame instead (see bedFrame/render).
+    function releaseTwin() {
+      const t = state.twin;
+      if (!t) return;
+      try { t.pause(); t.removeAttribute('src'); t.load(); t.remove(); } catch (error) { /* already detached */ }
+      state.twin = null;
+    }
     function twinFor(v) {
       const source = v.currentSrc || v.src || '';
       // 内嵌视频是一个数 MB 的 data URL。克隆一个孪生元素会把整串再挂到 DOM 上，
@@ -814,7 +820,7 @@ void main(){
       // 单路循环虽然有一次接缝，但底图会一直动——比卡住强。
       if (source.startsWith('data:')) return (state.twin = null);
       if (state.twin && state.twin.dataset.from === source) return state.twin;
-      if (state.twin) { try { state.twin.pause(); state.twin.removeAttribute('src'); state.twin.load(); } catch (error) { /* already gone */ } }
+      releaseTwin();
       let t = null;
       try { t = v.cloneNode(false); } catch (error) { t = null; }
       if (!t || !t.play) return (state.twin = null);
@@ -829,13 +835,19 @@ void main(){
       const src = state.videoBed;
       if (!src || src.readyState < 2 || !src.videoWidth) return null;
       let xf = state.xf;
-      if (!xf || xf.src !== src) state.xf = xf = { src, cur: src, alt: twinFor(src), on: false, lastTime: src.currentTime };
+      if (!xf || xf.src !== src) state.xf = xf = { src, cur: src, alt: null, on: false, lastTime: src.currentTime };
       const dur = xf.cur.duration;
-      // 单路视频（data URL 或测试桩）：回卷时把上一圈最后一帧盖到这一圈开头，再慢慢淡出。
+      const now = xf.cur.currentTime;
+      // 仙池首尾画面差别明显，用单路尾帧溶解就够了，不必再下载同一条片子的孪生副本。
+      // 龙门需要双路交叉溶解，但只在接近循环结尾时才创建孪生视频：首屏只请求当前场景那一条。
+      const wantsTwin = !src.dataset?.seamSeconds;
+      if (!xf.alt && wantsTwin && isFinite(dur) && dur >= 2.4 && now >= dur - Math.min(5, dur * .5)) {
+        xf.alt = twinFor(src);
+      }
+      // 单路视频（data URL / 仙池 / 测试桩）：回卷时把上一圈最后一帧盖到这一圈开头，再慢慢淡出。
       // 用视频自己的时钟判定回卷，不用帧数，慢机器上也不会错过。
       if (!xf.alt || !isFinite(dur) || dur < 2.4) {
-        const now = xf.cur.currentTime;
-        if (!xf.alt && isFinite(dur) && Number.isFinite(xf.lastTime) && now + .12 < xf.lastTime) {
+        if (isFinite(dur) && Number.isFinite(xf.lastTime) && now + .12 < xf.lastTime) {
           // Each scene can ask for a longer tail-frame dissolve. The Xian clip has visibly
           // different first and last frames, so it uses 0.9s instead of the short default.
           xf.seamTotal = Math.min(1.2, Math.max(.35, Number(src.dataset?.seamSeconds) || Math.min(.55, dur * .2)));
@@ -848,9 +860,9 @@ void main(){
       // screen stays in step with the clip even on a slow host, and the hand-over always lands just
       // before the clip would wrap.
       const fade = Math.min(.9, dur * .3), tail = .1, start = dur - fade - tail, end = dur - tail;
-      const now = xf.cur.currentTime;
       if (!xf.on) {
-        if (now < start) return xf.cur;
+        // 孪生视频还没缓冲好就先按单路播，不能把半张没解码的画面混进去。
+        if (now < start || (xf.alt.readyState || 0) < 2) return xf.cur;
         xf.on = true;
         try { xf.alt.currentTime = 0; const p = xf.alt.play(); if (p && p.catch) p.catch(() => {}); } catch (error) { /* keep the plain loop */ }
       }
@@ -1116,7 +1128,9 @@ void main(){
         // A new clip (or leaving the scene) restarts the dissolve bookkeeping: the twin is only useful
         // while the same file is on screen.
         state.videoBed = video || null; state.lastVideoBed = video || null; state.xf = null; state.bedStamp = null; state.videoRetryAt = 0;
-        if (state.twin) { try { if (!video) { state.twin.pause(); } } catch (error) { /* nothing to pause */ } }
+        // 换场景或退出视频底图时停掉孪生副本，别让上一条片子的请求在后台继续跑。
+        const source = video ? (video.currentSrc || video.src || '') : '';
+        if (state.twin && state.twin.dataset.from !== source) releaseTwin();
       },
       // A pellet, a finger or a fish's wake touches the near water or the far water; the ring it starts is
       // that much wider and rounder where the surface is close to the eye, and flatter where it recedes.
